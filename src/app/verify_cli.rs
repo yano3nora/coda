@@ -9,15 +9,15 @@
 //! without a terminal); the interactive loop is a thin blocking-read shell in
 //! the style of `input::inspect_key`, not the editor event loop.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::{env, fs, path::Path};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     input::{
-        InputEvent, Key, KeyEvent, KeyboardProtocolGuard, Modifiers, RawModeGuard,
-        drain_input_events, flush_pending_escape, poll_stdin_readable,
+        InputEvent, Key, KeyEvent, KeyboardProtocolGuard, Modifiers, RawModeGuard, TerminalInput,
+        drain_input_events, flush_pending_escape,
         quirks::{self, TerminalQuirk, suggest_ghostty_fix},
     },
     keymap::{Binding, Source, format_key_for_config},
@@ -381,7 +381,7 @@ fn run_interactive(mut session: VerifySession) -> io::Result<VerifySession> {
     )?;
     prompt(&mut stdout, &session)?;
 
-    let mut stdin = io::stdin().lock();
+    let mut stdin = TerminalInput::stdin();
     let mut byte_buffer = Vec::new();
     let mut chunk = [0_u8; 128];
     'outer: while !session.is_done() {
@@ -390,7 +390,7 @@ fn run_interactive(mut session: VerifySession) -> io::Result<VerifySession> {
         // sequence. Only a timeout can disambiguate it — same reasoning as
         // the editor event loop's `flush_pending_escape` path.
         let mut keys: Vec<KeyEvent> = Vec::new();
-        if poll_stdin_readable(ESC_FLUSH_POLL_MS)? {
+        if stdin.poll_readable(ESC_FLUSH_POLL_MS)? {
             let read = stdin.read(&mut chunk)?;
             if read == 0 {
                 write_raw_line(&mut stdout, "stdin closed; stopping")?;

@@ -23,12 +23,48 @@ static SIGNAL_RESTORE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SIGNAL_RESTORE_FD: AtomicI32 = AtomicI32::new(-1);
 static mut SIGNAL_RESTORE_TERMIOS: MaybeUninit<Termios> = MaybeUninit::uninit();
 
-/// Waits until stdin has input available, or until `timeout_ms` elapses.
+/// Unbuffered terminal input: readiness wait and `read(2)` on the same fd.
 ///
-/// Callers own decoding and timeout policy; this wrapper only keeps the
-/// terminal-specific readiness API inside the input layer.
-pub(crate) fn poll_stdin_readable(timeout_ms: i32) -> io::Result<bool> {
-    poll_fd_readable(STDIN_FILENO, timeout_ms)
+/// Both operations must see the same bytes. A userspace buffer between them
+/// (such as `io::stdin()`'s `BufReader`) hides already-read bytes from the
+/// readiness wait, so the tail of a paste sat unread until the next keystroke
+/// arrived (TASK-261005). Callers own decoding and timeout policy.
+#[derive(Debug)]
+pub(crate) struct TerminalInput {
+    fd: RawFd,
+}
+
+impl TerminalInput {
+    /// Reads from the process's stdin descriptor.
+    pub(crate) fn stdin() -> Self {
+        Self { fd: STDIN_FILENO }
+    }
+
+    #[cfg(test)]
+    fn from_fd(fd: RawFd) -> Self {
+        Self { fd }
+    }
+
+    /// Waits until input is available, or until `timeout_ms` elapses
+    /// (negative waits forever, matching `poll(2)`).
+    pub(crate) fn poll_readable(&self, timeout_ms: i32) -> io::Result<bool> {
+        poll_fd_readable(self.fd, timeout_ms)
+    }
+
+    /// Reads whatever is available, at most `buffer.len()` bytes. Returns 0
+    /// at end of input. `EINTR` is retried like `std::io::Read` does.
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read >= 0 {
+                return Ok(read as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }
 
 fn poll_fd_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
@@ -275,8 +311,34 @@ mod tests {
         ptr,
     };
 
-    use super::{Termios, poll_fd_readable, set_read_behavior};
+    use super::{TerminalInput, Termios, poll_fd_readable, set_read_behavior};
     use libc::{VMIN, VTIME};
+
+    /// Regression test (TASK-261005 paste stall): bytes the reader has not
+    /// returned yet must stay in the kernel, where the readiness wait can see
+    /// them. A buffered reader would swallow all 300 bytes on the first read
+    /// and leave the wait reporting "no input" for the remaining 44.
+    #[test]
+    fn unread_bytes_stay_visible_to_readiness_wait() {
+        let mut pipe_fds = [0_i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let [read_fd, write_fd] = pipe_fds;
+        let payload = [b'a'; 300];
+        let written = unsafe { libc::write(write_fd, payload.as_ptr().cast(), payload.len()) };
+        assert_eq!(written, 300);
+
+        let mut input = TerminalInput::from_fd(read_fd);
+        let mut chunk = [0_u8; 256];
+        assert_eq!(input.read(&mut chunk).unwrap(), 256);
+        assert!(input.poll_readable(0).unwrap(), "tail must stay readable");
+        assert_eq!(input.read(&mut chunk).unwrap(), 44);
+        assert!(!input.poll_readable(0).unwrap());
+
+        unsafe {
+            libc::close(write_fd);
+            libc::close(read_fd);
+        }
+    }
 
     /// Regression test (TASK-260820 resize crash): a signal interrupting
     /// `poll` (SIGWINCH on resize) must not surface as an error that unwinds

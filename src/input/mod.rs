@@ -24,7 +24,7 @@ pub use decoder::{
 pub use key_event::{Key, KeyEvent, Modifiers};
 pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
 pub use raw_terminal::RawModeGuard;
-pub(crate) use raw_terminal::poll_stdin_readable;
+pub(crate) use raw_terminal::TerminalInput;
 
 const EXIT_CTRL_C: u8 = 0x03;
 const EXIT_CTRL_D: u8 = 0x04;

@@ -13,4 +13,7 @@
 ## Backlogs
 - 他 editor profile import（Zed / Sublime / JetBrains）
 - syntax highlight 言語の追加候補 (ADR-0006 決定 7 の基準で要否を判断。出典は bat の `assets/syntaxes/02_Extra` が参考になる): nginx / systemd unit / ssh_config / `.env` / HCL (Terraform) / Nix / Kotlin / Swift / SCSS・Less / Vue・Svelte / GraphQL / Protobuf / PowerShell / JSONC (`tsconfig.json` 等)。TASK-260907 で TOML / INI / Dockerfile / git 系 / TypeScript は対応済み
-
+- windows: console 入力を `ReadConsoleInputW` の record から直接 UTF-8 に変換する。現状は `ReadConsoleW` を使い、「KEY_EVENT record は必ず文字を持つ」前提で待機している。文字を持たない record (key release / 修飾キー単独) が単独で残ると、読み切り中の read が次の打鍵まで block し描画が止まる。ConPTY の VT 入力では起きない想定だが、未検証 (TASK-261005)
+- windows: surrogate pair の上位と下位が別の `ReadConsoleW` 呼び出しに時間差で分かれると U+FFFD が 2 つになる。queue が空のときに block しない代わりの割り切り。理論上のケースで実害は未確認 (TASK-261005)
+- 貼り付け envelope の終端 `CSI 201~` の探索が chunk ごとに buffer 全体を再走査する。1MB の貼り付けで約 3 秒。走査済み offset を覚えて新着分だけ探せば線形になる (TASK-261005)
+- idle tick (100ms) ごとにカーソル位置の escape を毎回書き出している。実害は小さいが、画面が変わらない frame では出力を省ける (TASK-261005)

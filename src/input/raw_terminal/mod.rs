@@ -18,11 +18,11 @@ mod windows;
 #[cfg(unix)]
 pub use unix::RawModeGuard;
 #[cfg(unix)]
-pub(crate) use unix::poll_stdin_readable;
+pub(crate) use unix::TerminalInput;
 #[cfg(windows)]
 pub use windows::RawModeGuard;
 #[cfg(windows)]
-pub(crate) use windows::poll_stdin_readable;
+pub(crate) use windows::TerminalInput;
 
 static KEYBOARD_PROTOCOL_PUSHED: AtomicBool = AtomicBool::new(false);
 static WIN32_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);

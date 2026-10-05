@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -16,8 +16,8 @@ use crate::{
     input::{
         BracketedPasteGuard, CapabilityDetection, CapabilityProbe, InputEvent, Key, KeyEvent,
         KeyboardCapabilities, KeyboardProtocolGuard, Modifiers, MouseButton, MouseEvent,
-        MouseEventKind, MouseReportingGuard, RawModeGuard, drain_input_events,
-        flush_pending_escape, poll_stdin_readable,
+        MouseEventKind, MouseReportingGuard, RawModeGuard, TerminalInput, drain_input_events,
+        flush_pending_escape,
         quirks::{self, QuirkEffect, TerminalQuirk, suggest_ghostty_fix},
     },
     keymap::{EditorAction, EditorContext, ResolveResult, Resolver},
@@ -44,6 +44,13 @@ use super::{
 const DEFAULT_SEQUENCE_TIMEOUT: Duration =
     Duration::from_millis(config::DEFAULT_SEQUENCE_TIMEOUT_MS);
 const IDLE_POLL_MS: i32 = 100;
+
+/// Bytes read from the terminal per `read` call.
+const INPUT_CHUNK_BYTES: usize = 4096;
+/// Upper bound on input consumed before a frame is drawn. Queued input is
+/// drained in one go so a multi-chunk paste renders once, but a terminal
+/// streaming input nonstop must not starve rendering.
+const INPUT_DRAIN_LIMIT_BYTES: usize = 64 * 1024;
 /// Wheel scroll unit (ADR-0008 Open Question answer, 260712): 3 visual rows
 /// per notch, no acceleration.
 const WHEEL_SCROLL_LINES: isize = 3;
@@ -561,8 +568,9 @@ impl EventLoop {
         ));
         let _paste = BracketedPasteGuard::enable(alt.writer_mut())?;
         let _mouse = MouseReportingGuard::enable(alt.writer_mut())?;
-        let mut stdin = io::stdin().lock();
+        let mut terminal = TerminalInput::stdin();
         let mut byte_buffer = Vec::new();
+        let mut chunk = vec![0_u8; INPUT_CHUNK_BYTES];
         let (width, height) = terminal_size().unwrap_or((80, 24));
         self.screen_size = (width, height);
         let mut prev = Screen::new(width, height);
@@ -581,18 +589,13 @@ impl EventLoop {
             prev = next;
 
             let timeout = self.poll_timeout_ms();
-            if poll_stdin_readable(timeout)? {
-                let mut chunk = [0_u8; 256];
-                // EINTR (e.g. SIGWINCH on resize) is not a reason to quit;
-                // skip input handling and fall through to the housekeeping
-                // below, which picks up the pending resize flag.
-                let read = match stdin.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => Some(read),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
-                    Err(error) => return Err(error),
-                };
-                if let Some(read) = read {
+            if terminal.poll_readable(timeout)? {
+                let mut drained = 0;
+                loop {
+                    let read = terminal.read(&mut chunk)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
                     byte_buffer.extend_from_slice(&chunk[..read]);
                     if self.inspector.visible {
                         // Chunk-level approximation (design decision 260712):
@@ -606,8 +609,12 @@ impl EventLoop {
                             return Ok(());
                         }
                     }
-                    self.flush_terminal_writes(alt.writer_mut())?;
+                    drained += read;
+                    if drained >= INPUT_DRAIN_LIMIT_BYTES || !terminal.poll_readable(0)? {
+                        break;
+                    }
                 }
+                self.flush_terminal_writes(alt.writer_mut())?;
             } else if let Some(event) = flush_pending_escape(&mut byte_buffer) {
                 if self.handle_key(event) == QuitDecision::Quit {
                     return Ok(());
@@ -633,7 +640,6 @@ impl EventLoop {
                 first_render = true;
             }
         }
-        Ok(())
     }
 
     fn draw(&mut self, screen: &mut Screen) {

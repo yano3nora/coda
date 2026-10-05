@@ -23,7 +23,7 @@ use windows_sys::Win32::{
         ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
         ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         ENABLE_WINDOW_INPUT, GetConsoleMode, GetStdHandle, INPUT_RECORD, KEY_EVENT,
-        PeekConsoleInputW, ReadConsoleInputW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        PeekConsoleInputW, ReadConsoleInputW, ReadConsoleW, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
         SetConsoleCtrlHandler, SetConsoleMode, WriteConsoleA,
     },
     System::Threading::{ExitProcess, INFINITE, WaitForSingleObject},
@@ -53,6 +53,96 @@ fn checked_handle(handle: HANDLE) -> io::Result<HANDLE> {
     }
 }
 
+/// Unbuffered terminal input: readiness wait and `ReadConsoleW` on the same
+/// console handle.
+///
+/// Both operations must see the same input. `io::stdin()` keeps a `BufReader`
+/// between them, which hides already-read bytes from the readiness wait, so
+/// the tail of a paste sat unread until the next keystroke (TASK-261005).
+/// Reading UTF-16 via `ReadConsoleW` (as std does) keeps non-ASCII keystrokes
+/// intact; `ReadFile` would run them through the console input code page.
+#[derive(Debug)]
+pub(crate) struct TerminalInput {
+    /// A UTF-16 high surrogate whose low half has not been read yet. It
+    /// cannot be emitted alone, and the pending low half is a queued key
+    /// record, so the readiness wait still reports input.
+    pending_high_surrogate: Option<u16>,
+}
+
+impl TerminalInput {
+    /// Reads from the process's stdin console handle.
+    pub(crate) fn stdin() -> Self {
+        Self {
+            pending_high_surrogate: None,
+        }
+    }
+
+    /// Waits until key input is available, or until `timeout_ms` elapses
+    /// (negative waits forever, matching `poll(2)`).
+    pub(crate) fn poll_readable(&self, timeout_ms: i32) -> io::Result<bool> {
+        poll_stdin_readable(timeout_ms)
+    }
+
+    /// Reads whatever is available as UTF-8, at most `buffer.len()` bytes.
+    /// Returns 0 at end of input. `buffer` must hold at least 6 bytes.
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        debug_assert!(buffer.len() >= 6, "buffer too small for one UTF-16 unit");
+        let handle = stdin_handle()?;
+        // Every UTF-16 unit, including a pending high surrogate that turns
+        // out to be unpaired (U+FFFD), encodes to at most 3 UTF-8 bytes, so
+        // the output is at most 3 * (max_units + 1) bytes. Sizing the request
+        // this way means every converted byte fits and none has to be held
+        // back in a hidden buffer the readiness wait cannot see.
+        let max_units = (buffer.len() / 3).saturating_sub(1).max(1);
+        loop {
+            let mut units = vec![0_u16; max_units];
+            let mut read_units: u32 = 0;
+            let ok = unsafe {
+                ReadConsoleW(
+                    handle,
+                    units.as_mut_ptr().cast(),
+                    max_units as u32,
+                    &mut read_units,
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            units.truncate(read_units as usize);
+            if units.is_empty() {
+                return Ok(0);
+            }
+
+            let mut sequence: Vec<u16> = self.pending_high_surrogate.take().into_iter().collect();
+            sequence.extend_from_slice(&units);
+            if let Some(&last) = sequence.last()
+                && (0xD800..0xDC00).contains(&last)
+            {
+                self.pending_high_surrogate = sequence.pop();
+            }
+            let mut written = 0;
+            for decoded in char::decode_utf16(sequence) {
+                let character = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+                written += character.encode_utf8(&mut buffer[written..]).len();
+            }
+            if written > 0 {
+                return Ok(written);
+            }
+            // Only a lone high surrogate was read. Its low half is normally
+            // the next queued record (both halves are written together), so
+            // read again while input is queued. Blocking here would stall
+            // rendering and the capability deadline, so with nothing queued
+            // the half is treated as unpaired and emitted as U+FFFD; a low
+            // half arriving later then also becomes U+FFFD (TASK-261005).
+            if !poll_stdin_readable(0)? {
+                self.pending_high_surrogate = None;
+                return Ok(char::REPLACEMENT_CHARACTER.encode_utf8(buffer).len());
+            }
+        }
+    }
+}
+
 /// Waits until stdin has key input available, or until `timeout_ms` elapses
 /// (negative means wait forever, mirroring `poll(2)` semantics).
 ///
@@ -63,7 +153,12 @@ fn checked_handle(handle: HANDLE) -> io::Result<HANDLE> {
 /// non-key records, and only report readable for KEY_EVENT records (which,
 /// under ConPTY, are synthesized from the VT byte stream and therefore
 /// always carry bytes).
-pub(crate) fn poll_stdin_readable(timeout_ms: i32) -> io::Result<bool> {
+///
+/// Key records are deliberately not filtered further: `ReadConsoleW` turns
+/// some zero-character records into bytes (Ctrl+Space -> NUL, Alt+numpad on
+/// key release), so a peek-side filter would drop real input. The residual
+/// risk is documented in TASK-261005.
+fn poll_stdin_readable(timeout_ms: i32) -> io::Result<bool> {
     let handle = stdin_handle()?;
     let deadline = if timeout_ms < 0 {
         None

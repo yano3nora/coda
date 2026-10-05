@@ -18,11 +18,11 @@
 //!   loop of its own to drive a probe incrementally.
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
-use super::{InputEvent, RawModeGuard, drain_input_events, poll_stdin_readable, tty};
+use super::{InputEvent, RawModeGuard, TerminalInput, drain_input_events, tty};
 
 /// What this terminal can deliver to us, expressed as capabilities rather
 /// than protocol names (SPEC-0003). The keymap importer and resolver only
@@ -230,7 +230,7 @@ fn probe_blocking_tty(timeout: Duration) -> io::Result<CapabilityDetection> {
 
     let deadline = Instant::now() + timeout;
     let mut probe = CapabilityProbe::arm(deadline);
-    let mut stdin = io::stdin();
+    let mut stdin = TerminalInput::stdin();
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 128];
 
@@ -240,7 +240,7 @@ fn probe_blocking_tty(timeout: Duration) -> io::Result<CapabilityDetection> {
             return Ok(CapabilityDetection::LegacyTimeout);
         }
         let remaining_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
-        if !poll_stdin_readable(remaining_ms)? {
+        if !stdin.poll_readable(remaining_ms)? {
             // `poll` timed out; loop back around to the deadline check above
             // rather than trusting `remaining_ms` twice.
             continue;
