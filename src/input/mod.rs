@@ -26,19 +26,17 @@ pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
 pub use raw_terminal::RawModeGuard;
 pub(crate) use raw_terminal::TerminalInput;
 
-const EXIT_CTRL_C: u8 = 0x03;
-const EXIT_CTRL_D: u8 = 0x04;
-
 /// Starts the raw input inspector.
 ///
 /// The inspector prints each received byte chunk in both hexadecimal and escaped
-/// forms. It exits on `Ctrl+C` or `Ctrl+D` after restoring terminal settings via
-/// `RawModeGuard`.
+/// forms. It exits on two consecutive `Ctrl+C` presses after restoring terminal
+/// settings via `RawModeGuard`.
 pub fn inspect_key() -> io::Result<()> {
     let _raw_mode = RawModeGuard::enable_stdin()?;
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut buffer = [0_u8; 128];
+    let mut exit_gate = ExitGate::Idle;
 
     // Opt in to the kitty keyboard protocol "disambiguate" mode for this
     // session and immediately query the active flags. A supporting terminal
@@ -48,7 +46,7 @@ pub fn inspect_key() -> io::Result<()> {
 
     write_raw_line(
         &mut stdout,
-        "inspect-key: press keys to show raw bytes. Ctrl+C or Ctrl+D exits.",
+        "inspect-key: press keys to show raw bytes. Press Ctrl+C twice to exit.",
     )?;
     write_raw_line(
         &mut stdout,
@@ -69,9 +67,16 @@ pub fn inspect_key() -> io::Result<()> {
             write_raw_line(&mut stdout, &line)?;
         }
 
-        if chunk.contains(&EXIT_CTRL_C) || chunk.contains(&EXIT_CTRL_D) {
-            write_raw_line(&mut stdout, "exit")?;
-            return Ok(());
+        let was_armed = exit_gate == ExitGate::Armed;
+        match exit_gate.feed(chunk) {
+            ExitGate::Exit => {
+                write_raw_line(&mut stdout, "exit")?;
+                return Ok(());
+            }
+            ExitGate::Armed if !was_armed => {
+                write_raw_line(&mut stdout, "Press Ctrl+C again to exit.")?;
+            }
+            ExitGate::Armed | ExitGate::Idle => {}
         }
     }
 }
@@ -177,6 +182,40 @@ fn write_raw_line(stdout: &mut impl Write, line: &str) -> io::Result<()> {
     stdout.flush()
 }
 
+/// Exit state of the inspector: two consecutive `Ctrl+C` presses exit.
+///
+/// A single `Ctrl+C` must stay inspectable like any other key, so the first
+/// press only arms the gate and any other key disarms it. The gate matches
+/// the decoded key, not the raw `0x03` byte: the kitty "disambiguate" mode
+/// this inspector turns on makes terminals send `Ctrl+C` as `CSI 99;5u`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ExitGate {
+    Idle,
+    Armed,
+    Exit,
+}
+
+impl ExitGate {
+    /// Advances the gate with one input chunk and returns the new state.
+    fn feed(&mut self, chunk: &[u8]) -> Self {
+        let mut pending = chunk.to_vec();
+        for event in drain_input_events(&mut pending) {
+            // Protocol replies and pastes are not keypresses, so they
+            // neither arm nor disarm the gate.
+            let InputEvent::Key(key) = event else {
+                continue;
+            };
+            let is_ctrl_c = key == KeyEvent::new(Key::Char('c'), Modifiers::ctrl());
+            *self = match (*self, is_ctrl_c) {
+                (Self::Armed, true) => return Self::Exit,
+                (_, true) => Self::Armed,
+                (_, false) => Self::Idle,
+            };
+        }
+        *self
+    }
+}
+
 fn format_inspect_chunk(chunk: &[u8]) -> Vec<String> {
     let mut lines = vec![format!("Raw bytes: {}", escape_bytes(chunk))];
     let mut pending = chunk.to_vec();
@@ -275,7 +314,7 @@ pub fn escape_bytes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_bytes, format_chunk, format_inspect_chunk};
+    use super::{ExitGate, escape_bytes, format_chunk, format_inspect_chunk};
 
     #[test]
     fn escape_printable_ascii_without_hex_noise() {
@@ -298,6 +337,60 @@ mod tests {
             format_chunk(&[0x1b, b'[', b'1', b'0', b'6', b';', b'6', b'u']),
             r"Raw bytes: \x1b[106;6u | Hex: 0x1b 0x5b 0x31 0x30 0x36 0x3b 0x36 0x75"
         );
+    }
+
+    #[test]
+    fn exit_gate_exits_only_on_two_consecutive_ctrl_c() {
+        const LEGACY: &[u8] = b"\x03";
+        // kitty "disambiguate" mode, which inspect-key itself turns on.
+        const KITTY: &[u8] = b"\x1b[99;5u";
+        let cases: &[(&str, &[&[u8]], ExitGate)] = &[
+            ("single legacy", &[LEGACY], ExitGate::Armed),
+            ("single kitty", &[KITTY], ExitGate::Armed),
+            ("double legacy", &[LEGACY, LEGACY], ExitGate::Exit),
+            ("double kitty", &[KITTY, KITTY], ExitGate::Exit),
+            ("mixed encodings", &[LEGACY, KITTY], ExitGate::Exit),
+            ("both in one chunk", &[b"\x03\x03"], ExitGate::Exit),
+            ("other key disarms", &[KITTY, b"a", KITTY], ExitGate::Armed),
+            (
+                "ctrl+d no longer exits",
+                &[b"\x04", b"\x04"],
+                ExitGate::Idle,
+            ),
+            (
+                "kitty ctrl+d",
+                &[b"\x1b[100;5u", b"\x1b[100;5u"],
+                ExitGate::Idle,
+            ),
+            (
+                "cmd+c is not ctrl+c",
+                &[b"\x1b[99;9u", b"\x1b[99;9u"],
+                ExitGate::Idle,
+            ),
+            (
+                "ctrl+shift+c",
+                &[b"\x1b[99;6u", b"\x1b[99;6u"],
+                ExitGate::Idle,
+            ),
+            (
+                "paste holding the control byte",
+                &[b"\x1b[200~a\x03\x03b\x1b[201~"],
+                ExitGate::Idle,
+            ),
+            (
+                "protocol reply keeps the gate armed",
+                &[KITTY, b"\x1b[?1u", KITTY],
+                ExitGate::Exit,
+            ),
+        ];
+        for (name, chunks, expected) in cases {
+            let mut gate = ExitGate::Idle;
+            let mut last = gate;
+            for chunk in *chunks {
+                last = gate.feed(chunk);
+            }
+            assert_eq!(last, *expected, "case: {name}");
+        }
     }
 
     #[test]
